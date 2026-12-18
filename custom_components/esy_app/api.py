@@ -12,6 +12,23 @@ class EsyAppApiError(Exception):
     """Raised when an ESY API request fails."""
 
 
+class EsyAppAuthError(EsyAppApiError):
+    """Raised when the backend rejects the bearer token."""
+
+
+# The backend reports an expired token as HTTP 200 with an error code and a
+# message such as "token失效" ("token invalid") in the body, not as HTTP 401.
+AUTH_ERROR_CODES = {401, 403, "401", "403"}
+AUTH_ERROR_MARKERS = ("token", "失效", "登录", "unauthor", "未授权", "认证")
+
+
+def _is_auth_error(code: Any, msg: Any) -> bool:
+    if code in AUTH_ERROR_CODES:
+        return True
+    text = str(msg or "").lower()
+    return any(marker in text for marker in AUTH_ERROR_MARKERS)
+
+
 class EsyAppApiClient:
     """Async client for the esysunhome service."""
 
@@ -126,10 +143,10 @@ class EsyAppApiClient:
 
         try:
             return await self._request_authenticated(method, path, params=params, json=json)
-        except EsyAppApiError as err:
-            if "HTTP 401" not in str(err) or not self._username or not self._password:
+        except EsyAppAuthError as err:
+            if not self._username or not self._password:
                 raise
-            _LOGGER.info("ESY token expired or invalid, logging in again")
+            _LOGGER.info("ESY token rejected (%s), logging in again", err)
             await self.login()
             return await self._request_authenticated(method, path, params=params, json=json)
 
@@ -174,6 +191,8 @@ class EsyAppApiClient:
                 timeout=20,
             ) as resp:
                 text = await resp.text()
+                if resp.status in (401, 403):
+                    raise EsyAppAuthError(f"HTTP {resp.status}: {text[:200]}")
                 if resp.status >= 400:
                     raise EsyAppApiError(f"HTTP {resp.status}: {text[:200]}")
                 payload = await resp.json(content_type=None)
@@ -184,8 +203,11 @@ class EsyAppApiClient:
             raise EsyAppApiError("Invalid response payload")
 
         code = payload.get("code")
-        if code not in (None, 0, 200):
-            raise EsyAppApiError(str(payload.get("msg") or payload))
+        if code not in (None, 0, 200, "0", "200"):
+            msg = payload.get("msg")
+            if headers is not None and _is_auth_error(code, msg):
+                raise EsyAppAuthError(str(msg or payload))
+            raise EsyAppApiError(str(msg or payload))
 
         data = payload.get("data")
         if data is None:
